@@ -14,6 +14,8 @@ A high-performance Ethereum vanity address generator written in Rust that search
 
 ## Installation
 
+Binaries are available but it is recommended to build from source to avoid phishing attacks
+
 ### From Source
 
 ```bash
@@ -147,7 +149,7 @@ This approach is more efficient than checking random keys because each mnemonic 
 
 ## Performance
 
-The generator uses all available CPU cores by default and can process hundreds of thousands of addresses per second on modern hardware. By checking 10 addresses per mnemonic (default), you effectively 10x your search efficiency.
+The generator uses all available CPU cores by default and can process hundreds of thousands of addresses per second on modern hardware. 
 
 The actual time to find a match depends on the pattern length:
 
