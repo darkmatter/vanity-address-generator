@@ -1,10 +1,10 @@
-use rand::RngCore;
 use bip39::Mnemonic;
 use clap::{Parser, ValueEnum};
 use coins_bip32::{path::DerivationPath, prelude::*, xkeys::Parent};
 use hex::ToHex;
 use k256::{elliptic_curve::sec1::ToEncodedPoint, PublicKey, SecretKey};
 use rand::rngs::OsRng;
+use rand::RngCore;
 use rayon::prelude::*;
 use sha3::{Digest, Keccak256};
 use std::{
@@ -106,7 +106,10 @@ fn main() {
     if let Some(ref suffix) = want_suffix {
         println!("Suffix: {}", suffix);
     }
-    println!("Checking first {} addresses per mnemonic", args.addresses_per_mnemonic);
+    println!(
+        "Checking first {} addresses per mnemonic",
+        args.addresses_per_mnemonic
+    );
     println!("Derivation path: {}", args.derivation_path);
 
     if let Some(t) = args.threads {
@@ -125,7 +128,8 @@ fn main() {
         let found_clone = Arc::clone(&found);
         let attempts_clone = Arc::clone(&attempts);
         let interval = Duration::from_secs(args.progress_interval);
-        let pattern_len = want_prefix.as_ref().map(|p| p.len()).unwrap_or(0) + want_suffix.as_ref().map(|s| s.len()).unwrap_or(0);
+        let pattern_len = want_prefix.as_ref().map(|p| p.len()).unwrap_or(0)
+            + want_suffix.as_ref().map(|s| s.len()).unwrap_or(0);
         let addresses_per_mnemonic = args.addresses_per_mnemonic;
 
         std::thread::spawn(move || {
@@ -163,118 +167,130 @@ fn main() {
     }
 
     // Use an unbounded parallel iterator that keeps generating mnemonics until we find a match
-    (0u64..u64::MAX)
-        .into_par_iter()
-        .any(|_| {
+    (0u64..u64::MAX).into_par_iter().any(|_| {
+        if found.load(Ordering::Relaxed) {
+            return true;
+        }
+
+        // Generate a random mnemonic
+        let mut rng = OsRng;
+        let mut entropy = [0u8; 16]; // 12 words = 16 bytes of entropy
+        rng.fill_bytes(&mut entropy);
+        let mnemonic = Mnemonic::from_entropy(&entropy).expect("failed to generate mnemonic");
+        let seed = mnemonic.to_seed("");
+
+        // Check the first N addresses derived from this mnemonic
+        for index in 0..args.addresses_per_mnemonic {
             if found.load(Ordering::Relaxed) {
                 return true;
             }
 
-            // Generate a random mnemonic
-            let mut rng = OsRng;
-            let mut entropy = [0u8; 16]; // 12 words = 16 bytes of entropy
-            rng.fill_bytes(&mut entropy);
-            let mnemonic = Mnemonic::from_entropy(&entropy).expect("failed to generate mnemonic");
-            let seed = mnemonic.to_seed("");
+            // Update attempts counter for each address checked
+            attempts.fetch_add(1, Ordering::Relaxed);
 
-            // Check the first N addresses derived from this mnemonic
-            for index in 0..args.addresses_per_mnemonic {
-                if found.load(Ordering::Relaxed) {
-                    return true;
+            let (sk, addr_bytes, derivation_index) = gen_key_from_seed(&seed, &base_path, index);
+
+            let addr_lower = hex::encode(addr_bytes);
+            let checksummed = to_eip55(&addr_lower);
+
+            let matches = match args.mode {
+                Mode::Lower => {
+                    let prefix_match = want_prefix
+                        .as_ref()
+                        .is_none_or(|p| addr_lower.starts_with(p));
+                    let suffix_match = want_suffix.as_ref().is_none_or(|s| addr_lower.ends_with(s));
+                    prefix_match && suffix_match
                 }
+                Mode::Checksum => {
+                    let addr_checksum = checksummed.strip_prefix("0x").unwrap();
+                    let prefix_match = want_prefix
+                        .as_ref()
+                        .is_none_or(|p| addr_checksum.starts_with(p));
+                    let suffix_match = want_suffix
+                        .as_ref()
+                        .is_none_or(|s| addr_checksum.ends_with(s));
+                    prefix_match && suffix_match
+                }
+            };
 
-                // Update attempts counter for each address checked
-                attempts.fetch_add(1, Ordering::Relaxed);
+            if matches {
+                let elapsed = start_time.elapsed();
+                let total_attempts = attempts.load(Ordering::Relaxed);
 
-                let (sk, addr_bytes, derivation_index) = gen_key_from_seed(&seed, &base_path, index);
+                // Print result and stop everyone else
+                let sk_hex = sk.to_bytes().encode_hex::<String>();
+                // Zeroize secret key bytes after we've copied the hex out
+                let mut sk_bytes = sk.to_bytes();
+                sk_bytes.zeroize();
 
-                let addr_lower = hex::encode(addr_bytes);
-                let checksummed = to_eip55(&addr_lower);
+                println!("\n🎉 Found matching address!");
+                println!("  Address (lower):   0x{}", addr_lower);
+                println!("  Address (EIP-55):  {}", checksummed);
+                println!("  Mnemonic:          {}", mnemonic);
+                println!("  Derivation index:  {}", derivation_index.unwrap());
+                println!(
+                    "  Full path:         {}/{}",
+                    args.derivation_path,
+                    derivation_index.unwrap()
+                );
+                println!("  Private key (hex): 0x{}", sk_hex);
 
-                let matches = match args.mode {
+                // Optional: show the matched prefix/suffix to sanity-check
+                match args.mode {
                     Mode::Lower => {
-                        let prefix_match = want_prefix.as_ref().map_or(true, |p| addr_lower.starts_with(p));
-                        let suffix_match = want_suffix.as_ref().map_or(true, |s| addr_lower.ends_with(s));
-                        prefix_match && suffix_match
+                        if let Some(ref prefix) = want_prefix {
+                            println!(
+                                "  Matched lowercase prefix: {}",
+                                &addr_lower[..prefix.len().min(addr_lower.len())]
+                            );
+                        }
+                        if let Some(ref suffix) = want_suffix {
+                            let start = addr_lower.len().saturating_sub(suffix.len());
+                            println!("  Matched lowercase suffix: {}", &addr_lower[start..]);
+                        }
                     }
                     Mode::Checksum => {
-                        let addr_checksum = checksummed.strip_prefix("0x").unwrap();
-                        let prefix_match = want_prefix.as_ref().map_or(true, |p| addr_checksum.starts_with(p));
-                        let suffix_match = want_suffix.as_ref().map_or(true, |s| addr_checksum.ends_with(s));
-                        prefix_match && suffix_match
-                    }
-                };
-
-                if matches {
-                    let elapsed = start_time.elapsed();
-                    let total_attempts = attempts.load(Ordering::Relaxed);
-
-                    // Print result and stop everyone else
-                    let sk_hex = sk.to_bytes().encode_hex::<String>();
-                    // Zeroize secret key bytes after we've copied the hex out
-                    let mut sk_bytes = sk.to_bytes();
-                    sk_bytes.zeroize();
-
-                    println!("\n🎉 Found matching address!");
-                    println!("  Address (lower):   0x{}", addr_lower);
-                    println!("  Address (EIP-55):  {}", checksummed);
-                    println!("  Mnemonic:          {}", mnemonic.to_string());
-                    println!("  Derivation index:  {}", derivation_index.unwrap());
-                    println!("  Full path:         {}/{}", args.derivation_path, derivation_index.unwrap());
-                    println!("  Private key (hex): 0x{}", sk_hex);
-
-                    // Optional: show the matched prefix/suffix to sanity-check
-                    match args.mode {
-                        Mode::Lower => {
-                            if let Some(ref prefix) = want_prefix {
-                                println!(
-                                    "  Matched lowercase prefix: {}",
-                                    &addr_lower[..prefix.len().min(addr_lower.len())]
-                                );
-                            }
-                            if let Some(ref suffix) = want_suffix {
-                                let start = addr_lower.len().saturating_sub(suffix.len());
-                                println!(
-                                    "  Matched lowercase suffix: {}",
-                                    &addr_lower[start..]
-                                );
-                            }
+                        let chk = checksummed.strip_prefix("0x").unwrap();
+                        if let Some(ref prefix) = want_prefix {
+                            println!(
+                                "  Matched checksum prefix: {}",
+                                &chk[..prefix.len().min(chk.len())]
+                            );
                         }
-                        Mode::Checksum => {
-                            let chk = checksummed.strip_prefix("0x").unwrap();
-                            if let Some(ref prefix) = want_prefix {
-                                println!(
-                                    "  Matched checksum prefix: {}",
-                                    &chk[..prefix.len().min(chk.len())]
-                                );
-                            }
-                            if let Some(ref suffix) = want_suffix {
-                                let start = chk.len().saturating_sub(suffix.len());
-                                println!(
-                                    "  Matched checksum suffix: {}",
-                                    &chk[start..]
-                                );
-                            }
+                        if let Some(ref suffix) = want_suffix {
+                            let start = chk.len().saturating_sub(suffix.len());
+                            println!("  Matched checksum suffix: {}", &chk[start..]);
                         }
                     }
-
-                    println!("\n📊 Statistics:");
-                    println!("  Mnemonics checked: {}", format_number(total_attempts / args.addresses_per_mnemonic as u64));
-                    println!("  Total addresses:   {}", format_number(total_attempts));
-                    println!("  Time elapsed:      {:.2} seconds", elapsed.as_secs_f64());
-                    println!("  Rate:              {} addr/sec", format_number((total_attempts as f64 / elapsed.as_secs_f64()) as u64));
-
-                    found.store(true, Ordering::SeqCst);
-                    return true;
                 }
-            }
 
-            false
-        });
+                println!("\n📊 Statistics:");
+                println!(
+                    "  Mnemonics checked: {}",
+                    format_number(total_attempts / args.addresses_per_mnemonic as u64)
+                );
+                println!("  Total addresses:   {}", format_number(total_attempts));
+                println!("  Time elapsed:      {:.2} seconds", elapsed.as_secs_f64());
+                println!(
+                    "  Rate:              {} addr/sec",
+                    format_number((total_attempts as f64 / elapsed.as_secs_f64()) as u64)
+                );
+
+                found.store(true, Ordering::SeqCst);
+                return true;
+            }
+        }
+
+        false
+    });
 }
 
 /// Generate a key from BIP-39 seed with HD derivation
-fn gen_key_from_seed(seed: &[u8; 64], base_path: &DerivationPath, index: u32) -> (SecretKey, [u8; 20], Option<u32>) {
+fn gen_key_from_seed(
+    seed: &[u8; 64],
+    base_path: &DerivationPath,
+    index: u32,
+) -> (SecretKey, [u8; 20], Option<u32>) {
     use hmac::Mac;
     use sha2::Sha512;
 
