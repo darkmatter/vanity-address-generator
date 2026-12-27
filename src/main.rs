@@ -424,3 +424,42 @@ fn format_duration(seconds: f64) -> String {
         format!("{:.1} years", seconds / 31536000.0)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The published test mnemonic that Hardhat and Anvil use for their default accounts.
+    /// It is public, so never send real funds to it.
+    const PUBLIC_TEST_MNEMONIC: &str =
+        "test test test test test test test test test test test junk";
+
+    #[test]
+    fn mnemonic_derives_the_published_addresses() {
+        let seed = Mnemonic::from_str(PUBLIC_TEST_MNEMONIC)
+            .unwrap()
+            .to_seed("");
+        let base_path = DerivationPath::from_str("m/44'/60'/0'/0").unwrap();
+
+        for (index, expected) in [
+            (0, "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266"),
+            (1, "0x70997970C51812dc3A010C7d01b50e0d17dc79C8"),
+        ] {
+            let (_, address, _) = gen_key_from_seed(&seed, &base_path, index);
+            assert_eq!(to_eip55(&hex::encode(address)), expected);
+        }
+    }
+
+    /// Mixed-case, all-caps and all-lowercase examples from the EIP-55 specification.
+    #[test]
+    fn checksum_matches_the_eip55_examples() {
+        for expected in [
+            "0x5aAeb6053F3E94C9b9A09f33669435E7Ef1BeAed",
+            "0xfB6916095ca1df60bB79Ce92cE3Ea74c37c5d359",
+            "0x52908400098527886E0F7030069857D2E4169EE7",
+            "0xde709f2102306220921060314715629080e2fb77",
+        ] {
+            assert_eq!(to_eip55(&expected[2..].to_lowercase()), expected);
+        }
+    }
+}
